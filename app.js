@@ -354,7 +354,7 @@ function drillTo(k) {
   for (var i = 0; i < FORMULAS.length; i++) {
     for (var j = 0; j < keys.length; j++) {
       if (FORMULAS[i].t.indexOf(keys[j]) > -1) {
-        fxState.idx = i; fxState.vals = {}; fxState.q = '';
+        fxState.idx = i; fxState.vals = {}; fxState.src = {}; fxState.q = '';
         render('formula');
         return;
       }
@@ -453,7 +453,80 @@ function viewTree() {
 /* =========================================================
    二、算账：53 条公式，填数即算
    ========================================================= */
-var fxState = { idx: 0, q: '', vals: {} };
+var fxState = { idx: 0, q: '', vals: {}, src: {}, per: 'v' };
+
+/* ============ 算账页 · 从「我的数」带入 ============
+   公式里的变量 → 我的数里的指标。
+   · 率在「我的数」里存的是小数（0.032），公式要的是百分数（3.2），所以带 % 的要 ×100
+   · 对不上的变量一律不填、不推算，页面上明说「报表里没有」 */
+var FX_MAP = {
+  clicks: 'click', impressions: 'imp', in_store: 'uv', visitors: 'uv',
+  cart_users: 'cartU', orders: 'orderU', paid_orders: 'paidU',
+  gmv: 'gmv', paid_amt: 'gmv', paid_gmv: 'gmv',
+  a: 'instore', b: 'cart', c: 'order', d: 'pay',
+  aov: 'aov', margin: 'grossMargin',
+  spend: 'adSpend', ad_spend: 'adSpend', fixed_cost: 'fixedCost',
+  /* 报表里的补充项 */
+  imp_uv: 'impUv', conversions: 'conversions', new_users: 'newUsers',
+  refund_orders: 'refundOrders', refund_amt: 'refundAmt',
+  units: 'soldUnits', sold_units: 'soldUnits',
+  ad_gmv: 'adGmv', viewers: 'viewers', complaints: 'complaints'
+};
+
+/* 变量名和业务口径不一致的两条：客单价、连带率的分母该是支付订单，不是下单订单 */
+var FX_MAP_FIX = { 35: { orders: 'paidU' }, 36: { orders: 'paidU' } };
+
+var RATE_KEYS = { ctr: 1, instore: 1, cart: 1, order: 1, pay: 1, refundRate: 1, grossMargin: 1, commRate: 1 };
+
+function fxMetricOf(f, key) {
+  var fix = FX_MAP_FIX[f.n];
+  if (fix && fix[key]) return fix[key];
+  return FX_MAP[key] || null;
+}
+
+/* 取「我的数」里某个指标的本期（v）或上期（p）；没有就是 null */
+function storeVal(mk, per) {
+  if (!IS_CUSTOM) return null;
+  ensureBuckets();
+  var i, nd;
+  for (i = 0; i < STORE.nodes.length; i++) {
+    nd = STORE.nodes[i];
+    if (nd.k === mk) return per === 'p' ? numOrNull(nd.p) : numOrNull(nd.v);
+  }
+  var b = STORE.raw[mk] || STORE.extra[mk];
+  if (b) return per === 'p' ? numOrNull(b.p) : numOrNull(b.v);
+  /* 财务六项只有本期，没有上期 */
+  if (FIN_KEYS.indexOf(mk) > -1) return per === 'p' ? null : numOrNull(STORE[mk]);
+  return null;
+}
+
+/* 这条公式的这个变量，能不能从「我的数」里拿到数；拿到就返回换算后的值 */
+function fxMineVal(f, key, per) {
+  var mk = fxMetricOf(f, key);
+  if (!mk) return null;
+  var v = storeVal(mk, per);
+  if (v === null) return null;
+  if (!RATE_KEYS[mk]) return v;
+  return Math.round(v * 100 * 1e4) / 1e4;   /* 0.032 → 3.2，去掉浮点尾巴 */
+}
+
+function fxMineInfo(f) {
+  var per = fxState.per === 'p' ? 'p' : 'v';
+  var hit = [], miss = [], none = [];
+  f.v.forEach(function (v) {
+    if (!fxMetricOf(f, v[0])) { none.push(v[1]); return; }
+    if (fxMineVal(f, v[0], per) === null) miss.push(v[1]);
+    else hit.push(v[0]);
+  });
+  return { per: per, hit: hit, miss: miss, none: none };
+}
+
+function fxMineStat(mi) {
+  var s = '能对上 ' + mi.hit.length + ' 项';
+  if (mi.miss.length) s += '；' + (mi.per === 'p' ? '上期' : '本期') + '缺：' + mi.miss.join('、');
+  if (mi.none.length) s += '；报表里没有：' + mi.none.join('、');
+  return s + '。';
+}
 
 /* 侧栏按业务环节分组：找公式的人通常是先想到「我要看库存」而不是「第 19 条」 */
 var FX_ORDER = ['流量与转化', '用户与复购', '货与库存', '定价与利润', '投放效率', '交易与履约', '直播', '组织效率'];
@@ -748,14 +821,38 @@ function fxPanel() {
     + '<div class="fx-exp-zh">' + esc(zhExpr(f, false)) + '</div>'
     + '<div class="fx-exp-en">' + esc(f.x) + '</div></div>';
 
+  /* 只有换成自己的数据之后才出现：示例数据下没有「你的数」可带 */
+  if (IS_CUSTOM) {
+    var mi0 = fxMineInfo(f);
+    h += '<div class="fx-mine" id="fxmine">'
+      + '<button type="button" class="btn ghost" id="fxfill"' + (mi0.hit.length ? '' : ' disabled') + '>带入我的数</button>'
+      + '<span class="fx-per" role="group" aria-label="用哪一期的数">'
+      + '<button type="button" data-per="v"' + (mi0.per === 'v' ? ' class="on"' : '') + '>本期</button>'
+      + '<button type="button" data-per="p"' + (mi0.per === 'p' ? ' class="on"' : '') + '>上期</button>'
+      + '</span>'
+      + '<span class="fx-mstat">' + esc(fxMineStat(mi0)) + '</span>'
+      + '</div>';
+  }
+
   h += '<div class="fx-fields">';
+  var mi = IS_CUSTOM ? fxMineInfo(f) : null;
   f.v.forEach(function (v) {
     var key = v[0];
     var val = fxState.vals[key];
     if (val === undefined) val = defVal(v[1]);
+    var note = '';
+    if (mi) {
+      if (fxState.src[key] === 'mine') {
+        note = '<span class="fx-from" data-k="' + key + '">我的数 · ' + (mi.per === 'p' ? '上期' : '本期') + '</span>';
+      } else if (!fxMetricOf(f, key)) {
+        note = '<span class="fx-nomine">报表里没有</span>';
+      } else if (fxMineVal(f, key, mi.per) === null) {
+        note = '<span class="fx-nomine">' + (mi.per === 'p' ? '上期没有' : '本期没有') + '</span>';
+      }
+    }
     h += '<div class="field"><label>'
       + '<span class="fz">' + esc(v[1]) + '</span>'
-      + '<span class="fe">' + esc(key) + '</span></label>'
+      + '<span class="fe">' + esc(key) + '</span>' + note + '</label>'
       + '<div class="num">'
       + '<input type="number" step="any" data-k="' + key + '" value="' + val + '">'
       + '<span class="num-btns">'
@@ -782,12 +879,62 @@ function fxPanel() {
 /* =========================================================
    三、认词：104 个术语
    ========================================================= */
-var glState = { q: '', cat: -1, ti: -1 }; /* ti = 选中术语在 TERMS 里的下标，-1 = 没选 */
+var glState = { q: '', cat: -1, ti: -1, onlyUnknown: false }; /* ti = 选中术语在 TERMS 里的下标，-1 = 没选 */
+
+/* ============ 认词 · 已掌握 ============
+   存的是术语的中文名（104 个词里没有重名），加词也不会错位。
+   这是「看过没看过」的偏好，不跟经营数据混在一起，所以固定写本机长效存储。 */
+var KNOWN_KEY = 'donghang_known_v1';
+var known = {};
+
+function loadKnown() {
+  try {
+    var raw = localStorage.getItem(KNOWN_KEY);
+    if (!raw) return;
+    var o = JSON.parse(raw);
+    if (!o || typeof o !== 'object') return;
+    Object.keys(o).forEach(function (k) { if (o[k] && typeof k === 'string' && k.length <= 40) known[k] = 1; });
+  } catch (e) { }
+}
+
+function saveKnown() {
+  try { localStorage.setItem(KNOWN_KEY, JSON.stringify(known)); } catch (e) { }
+}
+
+function isKnown(t) { return !!(t && known[t.z]); }
+
+function knownCount() {
+  var n = 0;
+  TERMS.forEach(function (t) { if (isKnown(t)) n++; });
+  return n;
+}
+
+function toggleKnown(ti) {
+  var t = TERMS[ti];
+  if (!t) return;
+  if (known[t.z]) delete known[t.z]; else known[t.z] = 1;
+  saveKnown();
+  var grid = $('#glg');
+  if (grid) grid.innerHTML = glCards();
+  var prog = $('#glprog');
+  if (prog) prog.innerHTML = glProgHtml();
+}
+
+/* 进度条 + 「只看待掌握的」开关 */
+function glProgHtml() {
+  var n = knownCount(), total = TERMS.length;
+  var w = total ? Math.round(n / total * 100) : 0;
+  return '<span class="gl-pn">已掌握 <b>' + n + '</b> / ' + total + '</span>'
+    + '<span class="gl-pb" aria-hidden="true"><i style="width:' + w + '%"></i></span>'
+    + '<button type="button" class="chip' + (glState.onlyUnknown ? ' on' : '') + '" id="glkf"'
+    + ' aria-pressed="' + (glState.onlyUnknown ? 'true' : 'false') + '">只看待掌握的</button>';
+}
 
 function viewGlossary() {
   var h = '';
   h += '<div class="head"><div><h1>认词</h1>'
-    + '<div class="sub">' + TERMS.length + ' 个电商术语 · 中英对照 · 点卡片看大白话</div></div></div>';
+    + '<div class="sub">' + TERMS.length + ' 个电商术语 · 中英对照 · 点卡片看大白话</div>'
+    + '<div class="gl-prog" id="glprog">' + glProgHtml() + '</div></div></div>';
 
   h += '<div class="gl-bar">'
     + '<div class="gl-search"><input id="glq" placeholder="搜术语，中英文都行，如 SKU、坑产、roas" value="' + esc(glState.q) + '"></div>'
@@ -925,15 +1072,26 @@ function glCards() {
   var q = glState.q.toLowerCase();
   var list = TERMS.filter(function (t) {
     if (glState.cat > -1 && t.c !== glState.cat) return false;
+    if (glState.onlyUnknown && isKnown(t)) return false;
     if (!q) return true;
     return (t.z + ' ' + t.e + ' ' + t.a + ' ' + t.d).toLowerCase().indexOf(q) > -1;
   });
-  if (!list.length) return '<div class="empty">没有匹配的术语，换个词试试</div>';
+  if (!list.length) {
+    return '<div class="empty">'
+      + (glState.onlyUnknown ? '这一组里没有待掌握的了' : '没有匹配的术语，换个词试试')
+      + '</div>';
+  }
   return list.map(function (t) {
     var ti = TERMS.indexOf(t);
-    return '<div class="term' + (ti === glState.ti ? ' sel' : '') + '" data-ti="' + ti + '"'
+    var kn = isKnown(t);
+    return '<div class="term' + (ti === glState.ti ? ' sel' : '') + (kn ? ' known' : '') + '" data-ti="' + ti + '"'
       + ' role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="false"'
       + ' title="点开看大白话">'
+      + '<button type="button" class="term-ck" data-ck="' + ti + '"'
+      + ' aria-pressed="' + (kn ? 'true' : 'false') + '"'
+      + ' aria-label="' + (kn ? '已掌握，点一下取消' : '标记为已掌握') + '"'
+      + ' title="' + (kn ? '已掌握，点一下取消' : '标记为已掌握') + '">'
+      + '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.4 6.3l2.4 2.4 4.8-5.2"/></svg></button>'
       + '<div class="term-h"><span class="term-z">' + esc(t.z) + '</span>'
       + (t.a && t.a !== t.z ? '<span class="term-a">' + esc(t.a) + '</span>' : '')
       + '<span class="term-e">' + esc(t.e) + '</span></div>'
@@ -1503,6 +1661,38 @@ var STORE_BASE = JSON.parse(JSON.stringify({
 
 var FIN_KEYS = ['refundRate', 'grossMargin', 'adSpend', 'shipPerOrder', 'commRate', 'fixedCost'];
 
+/* 算账页要用的两类补充数据。
+   raw   —— 链路上的七个绝对数（曝光/点击/访客/加购/下单/支付/金额），它们不是看板节点
+   extra —— 报表里顺手带上的补充项（退款订单数、售出件数、广告成交额…）
+   旧版本存下来的数据没有这两块，读的时候一律当空的。 */
+var BUCKETS = {
+  raw: ['imp', 'click', 'uv', 'cartU', 'orderU', 'paidU', 'gmv'],
+  extra: ['refundOrders', 'refundAmt', 'soldUnits', 'adGmv', 'viewers',
+    'complaints', 'newUsers', 'impUv', 'conversions']
+};
+
+function numOrNull(x) {
+  return (typeof x === 'number' && isFinite(x)) ? x : null;
+}
+
+function ensureBuckets() {
+  if (!STORE.raw || typeof STORE.raw !== 'object') STORE.raw = {};
+  if (!STORE.extra || typeof STORE.extra !== 'object') STORE.extra = {};
+}
+
+/* 只导出认得的键，且三个位置都必须是数字或 null —— 不把别的东西写进 JSON */
+function bucketOut(src, keys) {
+  var o = {};
+  keys.forEach(function (k) {
+    var s = src && src[k];
+    if (!s) return;
+    var v = numOrNull(s.v);
+    if (v === null) return;
+    o[k] = { v: v, p: numOrNull(s.p), b: numOrNull(s.b) };
+  });
+  return o;
+}
+
 function readPersistPref() {
   try { if (localStorage.getItem(PERSIST_KEY) === '0') persistOn = false; } catch (e) { }
 }
@@ -1510,6 +1700,7 @@ function writePersistPref() {
   try { localStorage.setItem(PERSIST_KEY, persistOn ? '1' : '0'); } catch (e) { }
 }
 function storePayload() {
+  ensureBuckets();
   return JSON.stringify({
     name: STORE.name,
     period: STORE.period,
@@ -1518,7 +1709,9 @@ function storePayload() {
       var o = {};
       FIN_KEYS.forEach(function (k) { o[k] = STORE[k]; });
       return o;
-    })()
+    })(),
+    raw: bucketOut(STORE.raw, BUCKETS.raw),
+    extra: bucketOut(STORE.extra, BUCKETS.extra)
   });
 }
 
@@ -1547,6 +1740,20 @@ function applyStoreObject(o) {
   });
   if (o.fin) FIN_KEYS.forEach(function (k) {
     if (typeof o.fin[k] === 'number' && isFinite(o.fin[k])) STORE[k] = o.fin[k];
+  });
+  /* 两块补充数据整块换掉：导入一份不带补充项的旧 JSON 时，旧的补充项必须一起清掉，
+     不然会拿上一份报表的数去填这一份的公式 */
+  ['raw', 'extra'].forEach(function (name) {
+    var src = o[name];
+    STORE[name] = {};
+    if (!src || typeof src !== 'object') return;
+    BUCKETS[name].forEach(function (k) {
+      var s = src[k];
+      if (!s || typeof s !== 'object') return;
+      var v = numOrNull(s.v);
+      if (v === null) return;
+      STORE[name][k] = { v: v, p: numOrNull(s.p), b: numOrNull(s.b) };
+    });
   });
   if (typeof o.name === 'string' && o.name) STORE.name = o.name.slice(0, 40);
   if (typeof o.period === 'string' && o.period) STORE.period = o.period.slice(0, 60);
@@ -1655,6 +1862,8 @@ function restoreDefault() {
     });
   });
   FIN_KEYS.forEach(function (k) { STORE[k] = STORE_BASE.fin[k]; });
+  STORE.raw = {};
+  STORE.extra = {};
   TREE = buildTree();
 }
 
@@ -1838,6 +2047,25 @@ function bindDateRange() {
   }
 }
 
+/* 补充项的中文名：从导入层的字段表里取，取不到就退回键名 */
+function fieldLabel(k) {
+  if (typeof FIELD_DEFS === 'undefined') return k;
+  for (var i = 0; i < FIELD_DEFS.length; i++) if (FIELD_DEFS[i].k === k) return FIELD_DEFS[i].n;
+  return k;
+}
+
+/* 补充项的类型：count 不带小数，money 带 ¥ */
+function fieldType(k) {
+  if (typeof FIELD_DEFS === 'undefined') return 'count';
+  for (var i = 0; i < FIELD_DEFS.length; i++) if (FIELD_DEFS[i].k === k) return FIELD_DEFS[i].t;
+  return 'count';
+}
+
+function fmtField(k, v) {
+  if (v === null || v === undefined || !isFinite(v)) return '—';
+  return fieldType(k) === 'money' ? money(v, 2) : num(v, 0);
+}
+
 function fmtNodeVal(k, v) {
   if (v === null || v === undefined || !isFinite(v)) return '—';
   var node = null;
@@ -1906,6 +2134,26 @@ function dvPreview() {
       + '<span class="dt-src" style="grid-column:3 / -1">' + esc(src) + '</span></div>';
   });
   out += '</div>';
+
+  /* 补充项：算账页的公式会直接用它们，缺了不拦 */
+  var exKeys = BUCKETS.extra.filter(function (k) { return v.extra && v.extra[k]; });
+  out += '<div class="dt-sub">补充项 · 算账页会自动带入</div>';
+  if (!exKeys.length) {
+    out += '<div class="dt-gap">报表里没有补充项（退款订单数、售出件数、广告成交额、观看人次…）。'
+      + '缺了不影响看板，只是算账页里用到它们的那几格会继续用示例数。</div>';
+  } else {
+    out += '<div class="dt-tbl">';
+    exKeys.forEach(function (k) {
+      var e = v.extra[k];
+      out += '<div class="dt-tr">'
+        + '<span class="dt-n">' + esc(fieldLabel(k)) + '</span>'
+        + '<span class="dt-v">' + fmtField(k, e.v) + '</span>'
+        + '<span class="dt-v2">' + fmtField(k, e.p) + '</span>'
+        + '<span class="dt-v2">' + fmtField(k, e.b) + '</span>'
+        + '<span class="dt-src">报表直接给</span></div>';
+    });
+    out += '</div>';
+  }
 
   if (v.missing.length) {
     out += '<div class="dt-warn">还缺 <b>' + esc(v.missing.join('、')) + '</b>。'
@@ -2065,8 +2313,21 @@ function render(view, opts) {
   });
   try { if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view); } catch (e) { }
   syncTopbar(view);
+  syncSideFoot();
   /* 换页才归零；原地重绘（搜索、改名、开关）不动滚动位置，否则视线被硬拽回顶部 */
   if (!opts || !opts.keepScroll) window.scrollTo(0, 0);
+}
+
+/* 侧栏底部那句原来是写死的「示例数据 · 非真实经营」，
+   换成自己的数据后还这么说就自相矛盾了 —— 跟着状态走 */
+function syncSideFoot() {
+  var sf = document.querySelector('.side-foot');
+  if (!sf) return;
+  if (IS_CUSTOM) {
+    sf.innerHTML = '你的数据 · ' + esc(STORE.name) + '<br>只存在这台电脑的浏览器里';
+  } else {
+    sf.innerHTML = '示例数据 · 非真实经营<br>换数据只改 data.js';
+  }
 }
 
 /* 顶条里的页面名：跟着当前页走，顺手接住极端窄屏下的超长标题 */
@@ -2085,6 +2346,7 @@ function bindFxItems() {
     d.onclick = function () {
       fxState.idx = Number(d.getAttribute('data-fx'));
       fxState.vals = {};
+      fxState.src = {};
       render('formula', { keepScroll: true });
     };
   });
@@ -2202,27 +2464,70 @@ function bind(view) {
       var k = e.target && e.target.getAttribute ? e.target.getAttribute('data-k') : null;
       if (!k) return;
       fxState.vals[k] = e.target.value === '' ? 0 : Number(e.target.value);
+      /* 手改过就不再算「我的数」带进来的，免得标着来源骗人 */
+      if (fxState.src[k]) {
+        delete fxState.src[k];
+        var tag = panel.querySelector('.fx-from[data-k="' + k + '"]');
+        if (tag && tag.parentNode) tag.parentNode.removeChild(tag);
+      }
       var c = fxCalc(FORMULAS[fxState.idx]);
       var res = $('#fxres'), un = $('#fxun'), sub = $('#fxsub');
       if (res) res.textContent = c.shown;
       if (un) un.textContent = c.unit;
       if (sub) sub.textContent = fxSubText(FORMULAS[fxState.idx], c);
     });
-    /* 输入框右侧的上下调节：步长跟着量级走，改完复用上面那条 input 逻辑重算 */
+    /* 面板里的三件事：步进按钮、切换本期/上期、带入我的数。
+       都挂在容器上，所以重绘面板内容也不会丢 */
     if (panel) panel.addEventListener('click', function (e) {
-      var b = e.target && e.target.closest ? e.target.closest('.num-b') : null;
-      if (!b) return;
-      var k = b.getAttribute('data-k');
-      var inp = panel.querySelector('input[data-k="' + k + '"]');
-      if (!inp) return;
-      var v = Number(inp.value);
-      if (!isFinite(v)) v = 0;
-      var abs = Math.abs(v);
-      var step = abs >= 10000 ? 1000 : abs >= 1000 ? 100 : abs >= 100 ? 10 : 1;
-      var nv = v + step * Number(b.getAttribute('data-dir'));
-      if (nv < 0) nv = 0;
-      inp.value = String(Math.round(nv * 100) / 100);
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      var t = e.target;
+      var b = t && t.closest ? t.closest('.num-b') : null;
+      if (b) {
+        var k = b.getAttribute('data-k');
+        var inp = panel.querySelector('input[data-k="' + k + '"]');
+        if (!inp) return;
+        var v = Number(inp.value);
+        if (!isFinite(v)) v = 0;
+        var abs = Math.abs(v);
+        var step = abs >= 10000 ? 1000 : abs >= 1000 ? 100 : abs >= 100 ? 10 : 1;
+        var nv = v + step * Number(b.getAttribute('data-dir'));
+        if (nv < 0) nv = 0;
+        inp.value = String(Math.round(nv * 100) / 100);
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+
+      var f = FORMULAS[fxState.idx];
+
+      var pb = t && t.closest ? t.closest('[data-per]') : null;
+      if (pb) {
+        var per = pb.getAttribute('data-per') === 'p' ? 'p' : 'v';
+        if (per === fxState.per) return;
+        fxState.per = per;
+        /* 已经带入过的格子跟着换成新一期的数；那一期没有就退回示例值 */
+        f.v.forEach(function (x) {
+          if (fxState.src[x[0]] !== 'mine') return;
+          var nv2 = fxMineVal(f, x[0], per);
+          if (nv2 === null) { delete fxState.src[x[0]]; delete fxState.vals[x[0]]; }
+          else fxState.vals[x[0]] = nv2;
+        });
+        panel.innerHTML = fxPanel();
+        return;
+      }
+
+      var fb = t && t.closest ? t.closest('#fxfill') : null;
+      if (fb) {
+        if (fb.disabled) return;
+        var n = 0;
+        f.v.forEach(function (x) {
+          var nv3 = fxMineVal(f, x[0], fxState.per);
+          if (nv3 === null) return;
+          fxState.vals[x[0]] = nv3;
+          fxState.src[x[0]] = 'mine';
+          n++;
+        });
+        panel.innerHTML = fxPanel();
+        toast(n ? '已带入 ' + n + ' 项 · 用的是' + (fxState.per === 'p' ? '上期' : '本期') + '的数' : '这一条没有能带入的数');
+      }
     });
   }
 
@@ -2245,15 +2550,32 @@ function bind(view) {
       };
     });
     bindGlDropdown();
+    /* 进度条上的「只看待掌握的」 */
+    var prog = $('#glprog');
+    if (prog) prog.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('#glkf') : null;
+      if (!b) return;
+      glState.onlyUnknown = !glState.onlyUnknown;
+      glState.ti = -1;
+      refreshGlCur();
+      var g0 = $('#glg');
+      if (g0) g0.innerHTML = glCards();
+      prog.innerHTML = glProgHtml();
+    });
     /* 点卡片展开：事件委托挂在网格上，筛选用 innerHTML 换卡片也不会丢 */
     var grid = $('#glg');
     if (grid) {
       grid.addEventListener('click', function (e) {
+        /* 先看是不是点了「已掌握」——是的话只打勾，不展开卡片 */
+        var ck = e.target && e.target.closest ? e.target.closest('.term-ck') : null;
+        if (ck) { toggleKnown(Number(ck.getAttribute('data-ck'))); return; }
         var c = e.target && e.target.closest ? e.target.closest('.term') : null;
         if (c) openTermCard(Number(c.getAttribute('data-ti')), c);
       });
       grid.addEventListener('keydown', function (e) {
         if (e.key !== 'Enter' && e.key !== ' ') return;
+        /* 焦点在勾选按钮上时，回车/空格归按钮自己，别顺手把卡片展开 */
+        if (e.target && e.target.classList && e.target.classList.contains('term-ck')) return;
         var c = e.target && e.target.closest ? e.target.closest('.term') : null;
         if (!c) return;
         e.preventDefault();
@@ -2404,6 +2726,8 @@ window.addEventListener('hashchange', function () {
 
 syncCounts();
 readPersistPref();
+ensureBuckets();
+loadKnown();
 if (loadStore()) TREE = buildTree();
 
 var boot = 'tree', bootTerm = '';

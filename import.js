@@ -29,13 +29,32 @@ var FIELD_DEFS = [
   { k: 'aov', n: '客单价', t: 'money', alias: ['平均客单价', '客单价', '单均价', '客单'] },
 
   /* 财务 */
-  { k: 'refundRate', n: '退款率', t: 'rate', alias: ['退款比例', '退款率', '退货率'] },
+  { k: 'refundRate', n: '退款率', t: 'rate', alias: ['退款金额率', '退款比例', '退款率', '退货率'] },
   { k: 'grossMargin', n: '毛利率', t: 'rate', alias: ['商品毛利率', '毛利率'] },
   { k: 'adSpend', n: '推广费', t: 'money', alias: ['推广费用', '推广花费', '广告花费', '投放费用', '营销费用', '推广费', '广告费'] },
   { k: 'shipPerOrder', n: '单均运费', t: 'money', alias: ['单均履约', '单均快递', '单均运费', '快递费', '物流费', '运费'] },
   { k: 'commRate', n: '平台佣金率', t: 'rate', alias: ['平台佣金率', '平台扣点', '佣金率', '扣点'] },
-  { k: 'fixedCost', n: '固定成本', t: 'money', alias: ['人力与固定成本', '固定成本', '固定费用', '人力成本'] }
+  { k: 'fixedCost', n: '固定成本', t: 'money', alias: ['人力与固定成本', '固定成本', '固定费用', '人力成本'] },
+
+  /* 补充项：算账页的公式会用到。缺了不拦，只是那几格继续用示例数。
+     别名里刻意避开「曝光人数」（它已经归曝光量），免得抢错。 */
+  { k: 'refundOrders', n: '退款订单数', t: 'count', alias: ['退款订单数', '退款订单', '退款笔数', '退款单数'] },
+  { k: 'refundAmt', n: '退款金额', t: 'money', alias: ['退款金额', '退款总额', '退款额'] },
+  { k: 'soldUnits', n: '售出件数', t: 'count', alias: ['售出件数', '销售件数', '成交件数', '支付件数'] },
+  { k: 'adGmv', n: '广告成交额', t: 'money', alias: ['广告成交额', '广告成交金额', '推广成交额', '直通车成交额'] },
+  { k: 'viewers', n: '观看人次', t: 'count', alias: ['观看人次', '观看人数', '直播观看人次', '直播观看人数'] },
+  { k: 'complaints', n: '客诉订单数', t: 'count', alias: ['客诉订单数', '客诉订单', '投诉订单数', '客诉数'] },
+  { k: 'newUsers', n: '新增付费用户', t: 'count', alias: ['新增付费用户数', '新增付费用户', '新增成交用户', '新付费用户'] },
+  { k: 'impUv', n: '曝光 UV', t: 'count', alias: ['曝光uv', '曝光访客', '曝光独立访客'] },
+  { k: 'conversions', n: '转化数', t: 'count', alias: ['转化数', '转化次数'] }
 ];
+
+/* 原始计数：链路上的七个绝对数。它们不是看板节点，但算账页的公式要直接用 */
+var RAW_KEYS = ['imp', 'click', 'uv', 'cartU', 'orderU', 'paidU', 'gmv'];
+
+/* 补充项：报表里有就带上，没有就算了 */
+var EXTRA_KEYS = ['refundOrders', 'refundAmt', 'soldUnits', 'adGmv', 'viewers',
+  'complaints', 'newUsers', 'impUv', 'conversions'];
 
 /* ============ 二、拆表 ============ */
 
@@ -279,7 +298,29 @@ function buildValues(fields) {
   finRate('commRate', '平台佣金率', STORE.commRate);
   finMoney('fixedCost', '固定成本', STORE.fixedCost);
 
-  return { nodes: nodes, fin: fin, finSrc: finSrc, missing: missing, derived: derived };
+  /* 原始计数与补充项：只搬运，不推算。
+     三个位置（本期/上期/均值）哪个没有就是 null，绝不拿别的数凑。 */
+  function pick(k) {
+    var a = fields[k];
+    if (!a || !a[0] || !isFinite(a[0].v)) return null;
+    return {
+      v: a[0].v,
+      p: a[1] && isFinite(a[1].v) ? a[1].v : null,
+      b: a[2] && isFinite(a[2].v) ? a[2].v : null
+    };
+  }
+
+  var raw = {};
+  RAW_KEYS.forEach(function (k) { var o = pick(k); if (o) raw[k] = o; });
+
+  var extra = {};
+  EXTRA_KEYS.forEach(function (k) { var o = pick(k); if (o) extra[k] = o; });
+
+  return {
+    nodes: nodes, fin: fin, finSrc: finSrc,
+    missing: missing, derived: derived,
+    raw: raw, extra: extra
+  };
 }
 
 /* ============ 六、套用到 STORE 上 ============ */
@@ -298,6 +339,12 @@ function applyValues(res) {
   ['refundRate', 'grossMargin', 'adSpend', 'shipPerOrder', 'commRate', 'fixedCost'].forEach(function (k) {
     if (res.fin[k] !== undefined && isFinite(res.fin[k])) STORE[k] = res.fin[k];
   });
+
+  /* 原始计数与补充项：整块换掉，不留上一份报表的残影 */
+  STORE.raw = {};
+  RAW_KEYS.forEach(function (k) { if (res.raw[k]) STORE.raw[k] = res.raw[k]; });
+  STORE.extra = {};
+  EXTRA_KEYS.forEach(function (k) { if (res.extra[k]) STORE.extra[k] = res.extra[k]; });
 
   return true;
 }
@@ -319,7 +366,16 @@ function templateCSV() {
     '推广费,32000,28000,',
     '单均运费,9.5,9.5,',
     '平台佣金率,5%,5%,',
-    '固定成本,28000,28000,'
+    '固定成本,28000,28000,',
+    '退款订单数,104,118,',
+    '退款金额,17484,18704,',
+    '售出件数,2142,2295,',
+    '广告成交额,96300,87400,',
+    '观看人次,32000,28500,',
+    '客诉订单数,6,7,',
+    '新增付费用户,412,438,',
+    '曝光 UV,1180000,1050000,',
+    '转化数,1530,1639,'
   ].join('\n');
 }
 
@@ -339,6 +395,15 @@ function demoTSV() {
     '推广费\t32000\t28000',
     '单均运费\t9.5\t9.5',
     '平台佣金率\t5%\t5%',
-    '固定成本\t28000\t28000'
+    '固定成本\t28000\t28000',
+    '退款订单数\t104\t118',
+    '退款金额\t17484\t18704',
+    '售出件数\t2142\t2295',
+    '广告成交额\t96300\t87400',
+    '观看人次\t32000\t28500',
+    '客诉订单数\t6\t7',
+    '新增付费用户\t412\t438',
+    '曝光 UV\t1180000\t1050000',
+    '转化数\t1530\t1639'
   ].join('\n');
 }
