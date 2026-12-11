@@ -342,10 +342,11 @@ function wfLegendHtml() {
   }).join('');
 }
 
-/* 下钻：乘数 → 算账页里对应的那条公式 */
+/* 下钻：乘数 → 算账页里对应的那条公式。
+   关键词按公式标题里的原样字写，改了公式名这里要跟着改，不然会悄悄点不动。 */
 var DRILL_KEY = {
-  imp: ['曝光'], ctr: ['点击率'], instore: ['进店'],
-  cart: ['加购率'], order: ['下单率'], pay: ['支付率'], aov: ['客单价']
+  imp: ['CPM'], ctr: ['点击率'], instore: ['进店'],
+  cart: ['加购率'], order: ['下单转化率'], pay: ['支付转化率'], aov: ['客单价']
 };
 
 function drillTo(k) {
@@ -360,6 +361,8 @@ function drillTo(k) {
       }
     }
   }
+  /* 公式名改了、关键词没跟上时，别再悄悄没反应 */
+  toast('这个乘数暂时没有对应的公式');
 }
 
 function viewTree() {
@@ -1163,6 +1166,9 @@ function openTermCard(ti, cardEl) {
   if (xc.card) return;                  /* 已经开着，忽略重复点击 */
   var t = TERMS[ti];
   if (!t) return;
+  /* 卡片已经不在页面上就不开：标签页在后台时那两帧会拖很久，期间页面可能已经换过，
+     对着旧卡片开面板会得到一个位置错乱的遮罩，还会挡住整页的点击 */
+  if (!cardEl || !cardEl.isConnected) return;
   vtipHide();                           /* 面板盖上来之前，先把悬停提示收掉 */
   xcPurge();                            /* 上一轮如果没收干净，先清掉，绝不叠层 */
   var gen = ++xc.gen;
@@ -2698,7 +2704,13 @@ function openTermByKey(key) {
   /* 先把这张卡片滚到看得见的位置，面板才会贴着它长出来 */
   try { card.scrollIntoView({ block: 'center' }); } catch (e) { card.scrollIntoView(); }
   requestAnimationFrame(function () {
-    requestAnimationFrame(function () { openTermCard(ti, card); });
+    requestAnimationFrame(function () {
+      /* 等这两帧的工夫里，页面可能已经切走或重画过（标签页在后台时尤其容易）：
+         重新找一次这张卡片，找不到就不开，免得对着旧卡片长出一个错位的面板 */
+      if (curView !== 'glossary') return;
+      var now = document.querySelector('.term[data-ti="' + ti + '"]');
+      if (now) openTermCard(ti, now);
+    });
   });
   return true;
 }
